@@ -1,11 +1,11 @@
 {
-  "read": "2026-11-24",
-  "merged_total": 31,
+  "read": "2026-12-10",
+  "merged_total": 32,
   "projects": [
     {
       "name": "FFmpeg",
       "url": "https://ffmpeg.org/",
-      "merged": 19,
+      "merged": 20,
       "logo": "ffmpeg",
       "merged_url": "https://code.ffmpeg.org/FFmpeg/FFmpeg/pulls?state=closed&poster=1392"
     },
@@ -39,10 +39,10 @@
     },
     {
       "name": "Hindsight",
-      "url": "https://github.com/vectorize-io/hindsight",
+      "url": "https://github.com/hindsightai/hindsight",
       "merged": 1,
       "logo": "",
-      "merged_url": "https://github.com/vectorize-io/hindsight/pulls?q=is%3Apr+is%3Amerged+author%3Alusoris"
+      "merged_url": "https://github.com/hindsightai/hindsight/pulls?q=is%3Apr+is%3Amerged+author%3Alusoris"
     },
     {
       "name": "helm-charts",
