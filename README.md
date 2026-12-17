@@ -1,5 +1,7 @@
 I'm Kilian (`lusoris`), based in Germany. I build software with [AI coding agents](https://github.com/lusoris/lusoris/blob/main/AGENTS.md). I value precision, clear rules and evidence.
 
+**Community:** [Discord](https://discord.gg/xrNmh56vb7)
+
 ### Goals
 
 - **Consistent video scores.** I want [video quality measurements](https://github.com/vidiko/vmafx) to agree across CPUs and GPUs so encoder tuning rests on evidence.
