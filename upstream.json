@@ -1,11 +1,11 @@
 {
-  "read": "2026-12-18",
-  "merged_total": 33,
+  "read": "2026-12-24",
+  "merged_total": 34,
   "projects": [
     {
       "name": "FFmpeg",
       "url": "https://ffmpeg.org/",
-      "merged": 21,
+      "merged": 22,
       "logo": "ffmpeg",
       "merged_url": "https://code.ffmpeg.org/FFmpeg/FFmpeg/pulls?state=closed&poster=1392"
     },
