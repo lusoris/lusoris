@@ -1,25 +1,23 @@
-I'm Kilian (`lusoris`), based in Germany. I build software with [AI coding agents](https://github.com/lusoris/lusoris/blob/main/AGENTS.md). I value precision, clear rules and evidence.
+<!-- header-picture:start -->
+<!-- plurano/design-system delivers this picture (wide and phone, light and dark) -->
+<!-- header-picture:end -->
 
-**Community:** [Discord](https://discord.gg/xrNmh56vb7)
+# Kilian (lusoris)
 
-### Goals
+I'm Kilian, based in Germany, and I build open-source software for video quality, coding agents and media servers.
 
-- **Consistent video scores.** I want [video quality measurements](https://github.com/vidiko/vmafx) to agree across CPUs and GPUs so encoder tuning rests on evidence.
-- **AI on less power.** I want to explore [biologically inspired AI](https://github.com/tekmora/20-watts-was-enough) that works within small energy budgets.
-- **Accountable coding agents.** I want written engineering rules checked by machine through [Praetor](https://github.com/tekmora/praetor) (said PREE-tor, from the Latin *praetor*, a Roman magistrate whose rulings set legal precedent).
-- **Reusable software.** I want a small ecosystem of composable [Go](https://github.com/plurano/golusoris) and [SvelteKit](https://github.com/plurano/sveltesentio) modules.
+### Projects
 
-### How I work
+- **[VMAFx](https://vmafx.dev/)** measures how good a video looks, on CPU or GPU. It is a fork of Netflix VMAF that keeps its reference scores.
+- **[Praetor](https://tekmora.github.io/praetor/)** checks repositories, and the coding agents working in them, against written rules.
+- **[golusoris](https://plurano.github.io/golusoris/)** is a Go framework for backends where an app takes only the modules it needs.
+- **[20 Watts Was Enough](https://www.cordana.dev/)** is my research into AI that needs little energy, with the brain as a model.
+- **[SnatchArr](https://lusoris.github.io/SnatchArr/)** finds missing items for Sonarr, Radarr and similar apps without flooding indexers.
 
-- **Details matter.** I treat small inconsistencies as problems worth fixing.
-- **Rules apply to me.** I document standards and [automate their checks](https://github.com/lusoris/lusoris/blob/main/lefthook.yml) for my own work.
-- **Understand first.** I study prior attempts, weigh costs and revisit choices when evidence changes.
-- **Measure the result.** I prefer small solutions whose costs and results I can measure.
-- **Contribute upstream.** I send fixes back to their projects; <!-- upstream-count:start -->[34 of my pull requests](#upstream) are merged across 11 projects<!-- upstream-count:end -->.
+I work with [AI coding agents](https://github.com/lusoris/lusoris/blob/main/AGENTS.md), measure the results and send fixes back to the projects they belong to.
 
-### Upstream
-
-Fixes that left my own trees and were merged where they belong:
+<details>
+<summary><!-- upstream-count:start -->34 of my pull requests are merged across 11 projects<!-- upstream-count:end --></summary>
 
 <!-- upstream:start -->
 | Project | Merged |
@@ -37,14 +35,8 @@ Fixes that left my own trees and were merged where they belong:
 | [pact-go](https://github.com/pact-foundation/pact-go) | [1](https://github.com/pact-foundation/pact-go/pulls?q=is%3Apr+is%3Amerged+author%3Alusoris) |
 <!-- upstream:end -->
 
-### Contact
+</details>
 
-[![Discord: lusoris](https://img.shields.io/badge/Discord-lusoris-8b5cf6?style=for-the-badge&logo=discord&logoColor=white&labelColor=111a35)](https://discord.com/users/263704810040197130)
-
-I am [`lusoris`](https://discord.com/users/263704810040197130) on Discord.
-
-### Sponsoring
-
-My [GitHub Sponsors goal](https://github.com/sponsors/lusoris) is to cover cross-platform CI and GPU test runs for my public projects. You can also contribute through [Patreon](https://www.patreon.com/cw/Lusoris). Sponsorship buys no support and no priority.
+Talk to me on [Discord](https://discord.gg/xrNmh56vb7). [GitHub Sponsors](https://github.com/sponsors/lusoris) or [Patreon](https://www.patreon.com/cw/Lusoris) help pay for CI and GPU test runs. Sponsorship buys no support and no priority.
 
 <sub>My avatar is a character in the style of the Go gopher. The Go gopher was designed by Renee French and is licensed under the Creative Commons Attribution 4.0 licence. The upstream section is generated from <a href="upstream.json">upstream.json</a> by <a href="tools/render.py">tools/render.py</a>.</sub>

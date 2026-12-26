@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render the upstream section of README.md from upstream.json, so the page and the data cannot drift.
+"""Render the folded upstream table and plain-text summary counts in README.md from upstream.json.
 
 Usage: render.py            rewrite the table and the upstream counts, each between its two markers
        render.py --check    exit 1 when README.md differs from what the data gives, or the total is wrong
@@ -47,8 +47,8 @@ def problems(data):
 
 
 def count_phrase(data):
-    """The upstream counts, generated so that the inline count and the table cannot disagree."""
-    return f"{COUNT_START}[{data['merged_total']} of my pull requests](#upstream) are merged across {len(data['projects'])} projects{COUNT_END}"
+    """Plain-text upstream counts for the summary, generated from the same data as the table."""
+    return f"{COUNT_START}{data['merged_total']} of my pull requests are merged across {len(data['projects'])} projects{COUNT_END}"
 
 
 def replace(text, block, start=START, end=END):
@@ -72,16 +72,16 @@ def refused(text, data):
 
 
 def count_cases(data):
-    """The upstream counts: generated, agreeing with the table after a count change, and refused when a marker is missing or misplaced."""
+    """Plain-text upstream counts: agreeing with the table after a count change, and refused when a marker is missing or misplaced."""
     page = f"a {COUNT_START}old{COUNT_END} b\n{START}\nold\n{END}\n"
     done = render(page, data)
     more = dict(data, merged_total=4, projects=[*data["projects"], {"name": "E", "url": "https://example.org/e", "merged": 1, "merged_url": "https://example.org/e/pulls?q=is%3Amerged"}])
     moved = render(done, more)
     return [
-        ("the sentence holds the total and the project count, links the table, and keeps the text around it",
-         done.startswith(f"a {COUNT_START}[3 of my pull requests](#upstream) are merged across 2 projects{COUNT_END} b\n")),
+        ("the plain-text sentence holds the total and the project count and keeps the text around it",
+         done.startswith(f"a {COUNT_START}3 of my pull requests are merged across 2 projects{COUNT_END} b\n")),
         ("planted count change: sentence and table move together",
-         "[4 of my pull requests](#upstream) are merged across 3 projects" in moved and "| [E](https://example.org/e) |" in moved),
+         "4 of my pull requests are merged across 3 projects" in moved and "| [E](https://example.org/e) |" in moved),
         ("rendering twice changes nothing, the sentence included", render(done, data) == done),
         ("no count marker is refused", refused(f"{START}\nold\n{END}\n", data)),
         ("a second count marker pair is refused", refused(page + f"{COUNT_START}x{COUNT_END}\n", data)),
