@@ -110,6 +110,7 @@ def profile_problems(text):
 
 
 def profile_cases():
+    """Check the published profile and fixtures with broken anchors or evidence links."""
     page = (ROOT / "README.md").read_text(encoding="utf-8")
     return [
         ("missing work evidence", bool(profile_problems(page.replace("/upstream.json)", "/)")))),
@@ -121,6 +122,7 @@ def profile_cases():
 
 
 def selftest():
+    """Run the renderer and profile checks and report failing cases by name."""
     data = {"merged_total": 3, "projects": [{"name": "A-b", "url": "https://example.org/a", "merged_url": "https://example.org/a/pulls?q=is%3Amerged", "merged": 1, "logo": "x"},
                                             {"name": "C d", "url": "https://example.org/c", "merged_url": "https://example.org/c/pulls?q=is%3Amerged", "merged": 2, "logo": ""}]}
     page = f"top\n{START}\nold\n{END}\nbottom\n"
@@ -149,6 +151,7 @@ def selftest():
 
 
 def main(argv):
+    """Validate or refresh the README from upstream.json, or run the self-tests."""
     if argv[1:] == ["selftest"]:
         return selftest()
     data = json.loads((ROOT / "upstream.json").read_text(encoding="utf-8"))
