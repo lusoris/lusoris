@@ -10,15 +10,19 @@
 
 I'm Kilian, based in Germany, and I build open-source software for video quality, coding agents and media servers.
 
+<a name="goals"></a>
+
 ### Projects
 
-- **[VMAFx](https://vmafx.dev/)** measures how good a video looks, on CPU or GPU. It is a fork of Netflix VMAF that keeps its reference scores.
-- **[Praetor](https://tekmora.github.io/praetor/)** checks repositories, and the coding agents working in them, against written rules.
-- **[golusoris](https://plurano.github.io/golusoris/)** is a Go framework for backends where an app takes only the modules it needs.
-- **[20 Watts Was Enough](https://www.cordana.dev/)** is my research into AI that needs little energy, with the brain as a model.
-- **[SnatchArr](https://lusoris.github.io/SnatchArr/)** finds missing items for Sonarr, Radarr and similar apps without flooding indexers.
+- **[VMAFx](https://vmafx.dev/)** measures how good a video looks, on CPU or GPU. It is a fork of Netflix VMAF that [keeps its reference scores](https://github.com/vidiko/vmafx/blob/master/README.md).
+- **[Praetor](https://tekmora.github.io/praetor/)** [checks repositories](https://github.com/tekmora/praetor/blob/main/README.md), and the coding agents working in them, against written rules.
+- **[golusoris](https://plurano.github.io/golusoris/)** is a Go framework for backends where an app takes only [the modules it needs](https://github.com/plurano/golusoris/blob/main/README.md).
+- **[20 Watts Was Enough](https://www.cordana.dev/)** is my research into AI that needs little energy, with [the brain as a model](https://github.com/tekmora/20-watts-was-enough/blob/main/README.md).
+- **[SnatchArr](https://lusoris.github.io/SnatchArr/)** [finds missing items](https://github.com/lusoris/SnatchArr/blob/main/README.md) for Sonarr, Radarr and similar apps without flooding indexers.
 
-I work with [AI coding agents](https://github.com/lusoris/lusoris/blob/main/AGENTS.md), measure the results and send fixes back to the projects they belong to.
+<a name="how-i-work"></a>I work with [AI coding agents](https://github.com/lusoris/lusoris/blob/main/AGENTS.md), measure the results and [send fixes back](https://github.com/lusoris/lusoris/blob/main/upstream.json) to the projects they belong to.
+
+<a name="upstream"></a>
 
 <details>
 <summary><!-- upstream-count:start -->34 of my pull requests are merged across 11 projects<!-- upstream-count:end --></summary>
@@ -41,6 +45,6 @@ I work with [AI coding agents](https://github.com/lusoris/lusoris/blob/main/AGEN
 
 </details>
 
-Talk to me on [Discord](https://discord.gg/xrNmh56vb7). [GitHub Sponsors](https://github.com/sponsors/lusoris) or [Patreon](https://www.patreon.com/cw/Lusoris) help pay for CI and GPU test runs. Sponsorship buys no support and no priority.
+<a name="contact"></a>Talk to me on [Discord](https://discord.gg/xrNmh56vb7). <a name="sponsoring"></a>[GitHub Sponsors](https://github.com/sponsors/lusoris) or [Patreon](https://www.patreon.com/cw/Lusoris) help pay for CI and GPU test runs. Sponsorship buys no support and no priority.
 
 <sub>My avatar is a character in the style of the Go gopher. The Go gopher was designed by Renee French and is licensed under the Creative Commons Attribution 4.0 licence. The upstream section is generated from <a href="upstream.json">upstream.json</a> by <a href="tools/render.py">tools/render.py</a>.</sub>
