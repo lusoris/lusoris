@@ -1,5 +1,9 @@
 <!-- header-picture:start -->
-<!-- plurano/design-system delivers this picture (wide and phone, light and dark) -->
+<!-- Artwork from the Plurano design system, tools/look/kit.py build pictures lusoris. -->
+<picture>
+  <source media="(max-width: 540px)" srcset="assets/workshop-phone.png">
+  <img src="assets/workshop.png" width="100%" alt="lusoris — a pine marten at a workbench with a model tractor and a book of checklists">
+</picture>
 <!-- header-picture:end -->
 
 # Kilian (lusoris)
