@@ -1,8 +1,8 @@
-#!/usr/bin/env python3
 """Read-only periodic checkpoint and draft-publication planner."""
 
 import argparse
 import json
+import math
 import os
 import re
 import stat
@@ -13,16 +13,15 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import common
 from common import HookBudget, HookError, prepare_checkpoint_session, run_bounded
 
 MAX_OUTPUT = 1024 * 1024
 MAX_PATHS = 10000
-MAX_WORKTREES = 512
 MAX_UNFINISHED_WORKTREES = 20
 MAX_WORKTREE_ACTIONS = 10
 OPEN_ITEMS_LIMIT = 1024 * 1024
 SESSION_ENV = "PRAETOR_CHECKPOINT_SESSION"
-MAX_RECORD_BYTES = 512 * 1024
 OWNERSHIP_UNKNOWN_REASON = "worktree ownership unknown: judged by recent activity"
 SESSION_HASH_RE = re.compile(r"^[0-9a-f]{16}$")
 # The hook has no session-start timestamp; recent Git admin-file activity stands in for
@@ -30,9 +29,16 @@ SESSION_HASH_RE = re.compile(r"^[0-9a-f]{16}$")
 WORKTREE_ACTIVITY_WINDOW = 24 * 60 * 60
 WORKTREE_CHECK_BUDGET = 22
 WORKTREE_CHECK_WORKERS = 8
-WORKTREE_COMMAND_TIMEOUT = 1
+BUDGET_ENV = "PRAETOR_CHECKPOINT_BUDGET"
+DEADLINE_ENV = "PRAETOR_CHECKPOINT_DEADLINE_MS"
+STOP_SECONDS = 30
+REPORT_MARGIN = 0.5
+STABILITY_RESERVE = 0.5
+UNREAD_REASON = "worktree unread (listing limit or scan deadline reached)"
 # Seconds per Git call of the landed-by-content check, which diffs and applies a whole branch.
 LANDED_CHECK_TIMEOUT = 5
+# Seconds for git check-ref-format, the judge of a remote or base name.
+REF_CHECK_TIMEOUT = 5
 PULL_REQUEST_TIMEOUT = 2
 # gh 2.100.0 requests the first 100 contexts for pr list; equality is incomplete.
 MAX_CHECKS = 100
@@ -77,8 +83,74 @@ class CheckpointError(Exception):
     """A bounded, actionable planner failure."""
 
 
-def _run(argv, root, *, allowed=(0,), network=False, timeout=None, index=None):
-    """Run a bounded command with repository selection isolated from the caller."""
+class _BudgetExhausted(Exception):
+    """Stop the whole judgement, including checks that recover from Git errors."""
+
+
+BUDGET_REASON = "pull request state not verified (worktree check budget exhausted)"
+
+
+class _Evaluation(threading.local):
+    """Keep the caller's budget local to this thread. Workers receive it explicitly."""
+
+    budget = None
+
+
+_STOP = _Evaluation()
+
+
+class _StopBudget(HookBudget):
+    """Track the active phase for the caller even if it has to kill the evaluator."""
+
+    phase = "configuration"
+
+    def charge_startup(self, grant, reserve):
+        """Translate the caller's wall deadline once, keeping the monotonic cap."""
+        raw = os.environ.get(DEADLINE_ENV)
+        if raw is None:
+            return
+        if not re.fullmatch(r"[0-9]{1,19}", raw):
+            raise CheckpointError(f"invalid {DEADLINE_ENV}")
+        now = time.monotonic()
+        remaining = (int(raw) * 1_000_000 - time.time_ns()) / 1_000_000_000
+        if remaining <= reserve or remaining > grant:
+            raise CheckpointError(f"invalid or spent {DEADLINE_ENV}")
+        self.expires = min(self.expires, now + remaining - reserve)
+
+
+def _stop_budget():
+    """Reserve time to report before the Go hook cancels its child."""
+    if not hasattr(common, "listed_worktrees") or not hasattr(
+        common, "CHECKPOINT_GRACE"
+    ):
+        raise CheckpointError(
+            "common.py lacks bounded listed_worktrees. Restore checkpoint.py and "
+            "common.py from the same reviewed checkout."
+        )
+    raw = os.environ.get(BUDGET_ENV, str(STOP_SECONDS))
+    try:
+        seconds = float(raw)
+    except ValueError as error:
+        raise CheckpointError(f"invalid {BUDGET_ENV}") from error
+    reserve = REPORT_MARGIN + 2 * common.CHECKPOINT_GRACE
+    if not math.isfinite(seconds) or seconds <= reserve:
+        raise CheckpointError(f"invalid or spent {BUDGET_ENV}")
+    grant = min(seconds, STOP_SECONDS)
+    budget = _StopBudget(grant - reserve)
+    budget.charge_startup(grant, reserve)
+    return budget
+
+
+def _step(name):
+    """Flush the phase before a potentially blocking stop read."""
+    active = _STOP.budget
+    if active is not None:
+        active.phase = name
+        print("checkpoint step: " + name, file=sys.stderr, flush=True)
+
+
+def _command_env(index, argv):
+    """Isolate repository selection and keep Git trace output out of ref diagnostics."""
     env = dict(os.environ)
     for key in (
         "GIT_DIR",
@@ -94,22 +166,177 @@ def _run(argv, root, *, allowed=(0,), network=False, timeout=None, index=None):
     )
     if index is not None:
         env["GIT_INDEX_FILE"] = str(index)
+    if argv[0] == "git" and argv[1] in {
+        "check-ref-format",
+        "rev-parse",
+        "symbolic-ref",
+        "show-ref",
+        "config",
+        "ls-remote",
+        "merge-base",
+    }:
+        env = {k: v for k, v in env.items() if not k.startswith("GIT_TRACE")}
+        if argv[1] == "show-ref":
+            env["LC_ALL"] = "C"  # Match Git's untranslated ref diagnostics.
+    return env
+
+
+def _require_capture_result():
+    """Reject partial adoptions with an older common.py before starting a command."""
+    if "capture_result" not in (run_bounded.__kwdefaults__ or {}):
+        raise HookError(
+            "common.py lacks run_bounded capture_result. Restore both scripts "
+            "from the same reviewed checkout before running praetorctl adopt."
+        )
+
+
+def _run(
+    argv,
+    root,
+    *,
+    allowed=(0,),
+    network=False,
+    timeout=None,
+    index=None,
+    ref_check=False,
+    budget=None,
+):
+    """Run a bounded command, retaining exit status and stderr for ref checks."""
+    active = budget or _STOP.budget
     try:
-        return run_bounded(
+        _require_capture_result()
+        limit = timeout if timeout is not None else (15 if network else TIMEOUT)
+        result = run_bounded(
             argv,
             cwd=root,
-            timeout=timeout if timeout is not None else (15 if network else TIMEOUT),
+            env=_command_env(index, argv),
+            timeout=active.timeout(limit) if active else limit,
             max_output=MAX_OUTPUT,
             allowed=allowed,
-            env=env,
+            capture_result=ref_check,
+            grace=common.CHECKPOINT_GRACE if active else None,
         )
+        if active:
+            active.timeout(limit)
+        return result
     except HookError as error:
+        if budget and time.monotonic() >= budget.expires:
+            raise _BudgetExhausted(BUDGET_REASON) from error
+        if argv[:2] == ["git", "check-ref-format"]:
+            raise CheckpointError(f"Git name check failed: {error}") from error
         raise CheckpointError(str(error)) from error
 
 
 def _git(root, *args, **kwargs):
     """Run Git through the checkpoint command boundary."""
     return _run(["git", *args], root, **kwargs)
+
+
+def _git_text(command, raw, *, path=False, allow_empty=False):
+    """Remove exactly Git's record LF. Only a filesystem path can contain another LF."""
+    value = raw[:-1]
+    if (
+        not raw.endswith(b"\n")
+        or (not value and not allow_empty)
+        or b"\0" in value
+        or (not path and b"\n" in value)
+    ):
+        raise CheckpointError(f"git {command} returned malformed text")
+    try:
+        return os.fsdecode(value)
+    except UnicodeError as error:
+        raise CheckpointError(f"git {command} returned undecodable text") from error
+
+
+def _optional_git_text(command, result, *, allow_empty=False):
+    """Distinguish a missing value (status 1) from a truncated successful answer."""
+    if result.returncode == 1 and not result.stdout and not result.stderr:
+        return None
+    if result.returncode:
+        raise CheckpointError(f"git {command} exited {result.returncode}")
+    return _git_text(command, result.stdout, allow_empty=allow_empty)
+
+
+def _config_value(result):
+    """Read one `git config --null` value, which may hold line feeds; None when it is unset."""
+    if result.returncode == 1 and not result.stdout and not result.stderr:
+        return None
+    value = result.stdout[:-1]
+    if result.returncode or not result.stdout.endswith(b"\0") or b"\0" in value:
+        raise CheckpointError("git config returned a malformed value")
+    return value
+
+
+def _git_oid(command, raw):
+    """Require one full lowercase SHA-1 or SHA-256 object ID and its LF."""
+    oid = _git_text(command, raw)
+    if not raw.isascii() or not OID.fullmatch(oid):
+        raise CheckpointError(f"git {command} returned a malformed object ID")
+    return oid
+
+
+def _git_numbers(command, raw, count=1):
+    """Read Git's unsigned decimal fields, tab-separated in left/right counts."""
+    fields = _git_text(command, raw).split("\t")
+    if (
+        not raw.isascii()
+        or len(fields) != count
+        or any(not re.fullmatch("[0-9]{1,20}", field) for field in fields)
+    ):
+        raise CheckpointError(f"git {command} returned a malformed count")
+    return tuple(map(int, fields))
+
+
+def _git_flag(command, raw):
+    """Read a literal Git boolean."""
+    if raw not in (b"true\n", b"false\n"):
+        raise CheckpointError(f"git {command} returned a malformed flag")
+    return raw == b"true\n"
+
+
+# Windows has no raw byte names: it would replace a byte escape and ask Git about another ref.
+POSIX = os.name == "posix"
+
+
+def _valid_ref_argument(name):
+    """Keep option-like names and unrepresentable arguments out of Git calls."""
+    if (
+        not isinstance(name, str)
+        or not 1 <= len(name) <= 200
+        or name.startswith("-")
+        or "\0" in name
+    ):
+        return False
+    try:
+        # Restrict surrogates to byte escapes even where fsencode uses surrogatepass.
+        name.encode("utf-8", "surrogateescape" if POSIX else "strict")
+        os.fsencode(name)
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _valid_ref_name(name, *, remote=False, budget=None):
+    """Check a literal full ref without expanding branch shorthand."""
+    if not _valid_ref_argument(name) or (not remote and name == "HEAD"):
+        return False
+    ref = f"refs/remotes/{name}/x" if remote else f"refs/heads/{name}"
+    result = _git(
+        Path(__file__).resolve().parent,
+        "check-ref-format",
+        ref,
+        timeout=REF_CHECK_TIMEOUT,
+        ref_check=True,
+        budget=budget,
+    )
+    if result.returncode in (0, 1) and not result.stdout and not result.stderr:
+        return result.returncode == 0
+    diagnostic = result.stderr[:512].partition(b"\n")[0]
+    detail = diagnostic.decode("utf-8", "replace")
+    raise CheckpointError(
+        f"Git name check failed: git check-ref-format exited {result.returncode}"
+        + (f": {detail}" if detail else "")
+    )
 
 
 # Descriptor-relative opens are how the policy path is confined: each component is opened
@@ -294,8 +521,23 @@ def _validate_config(value, pairs):
     return value
 
 
+def _accepted_policy_name(value, field):
+    """Whether Git accepts the remote or base name of the policy.
+
+    A disabled policy publishes nothing. Stop still reads both names for its linked worktrees, as
+    one full ref that has to exist, and an unknown ref proves no landing. A check that cannot
+    answer therefore stops nothing there; a name Git refuses stays refused.
+    """
+    try:
+        return _valid_ref_name(value[field], remote=field == "remote")
+    except CheckpointError:
+        if value["enabled"]:
+            raise
+        return True
+
+
 def _validate_thresholds_and_refs(value):
-    """Validate checkpoint thresholds and nonempty remote references."""
+    """Validate checkpoint thresholds and check remote and base names in Git."""
     if (
         type(value["commit_after_minutes"]) is not int
         or not 1 <= value["commit_after_minutes"] <= 1440
@@ -303,14 +545,11 @@ def _validate_thresholds_and_refs(value):
         or not 1 <= value["commit_after_files"] <= 1000
     ):
         raise CheckpointError("checkpoint thresholds are outside their bounds")
-    if any(
-        not isinstance(value[name], str)
-        or not REF_NAME.fullmatch(value[name])
-        or ".." in value[name]
-        or "//" in value[name]
-        for name in ("remote", "base")
-    ):
-        raise CheckpointError("checkpoint remote and base must be nonempty strings")
+    for field in ("remote", "base"):
+        if not _accepted_policy_name(value, field):
+            raise CheckpointError(f"checkpoint {field} is not a valid Git name")
+        # JSON can spell the same Git bytes in two ways; keep the one Git answers are read in.
+        value[field] = os.fsdecode(os.fsencode(value[field]))
 
 
 def _validate_repository(repo, prefixes):
@@ -387,30 +626,23 @@ WORKTREE_DIFF = ("--no-ext-diff", "--no-textconv", "--ignore-submodules=all")
 NAME_ONLY = ("--name-only", "-z", "--no-renames")
 
 
-def _diff_names(root, *options, timeout=None):
+def _diff_names(root, *options, **limits):
     """Read changed paths with external diff and text conversion disabled."""
-    return _paths(_git(root, "diff", *WORKTREE_DIFF, *options, timeout=timeout))
+    return _paths(_git(root, "diff", *WORKTREE_DIFF, *options, **limits))
 
 
-def _worktree(root, timeout=None):
+def _worktree(root, budget=None):
     """Collect tracked and untracked public worktree changes."""
-    tracked = _diff_names(root, *NAME_ONLY, "--", timeout=timeout)
+    limits = {"budget": budget}
+    tracked = _diff_names(root, *NAME_ONLY, "--", **limits)
     untracked = _paths(
-        _git(
-            root,
-            "ls-files",
-            "--others",
-            "--exclude-standard",
-            "-z",
-            "--",
-            timeout=timeout,
-        )
+        _git(root, "ls-files", "--others", "--exclude-standard", "-z", "--", **limits)
     )
-    staged = _diff_names(root, "--cached", *NAME_ONLY, "--", timeout=timeout)
+    staged = _diff_names(root, "--cached", *NAME_ONLY, "--", **limits)
     private_writes = _diff_names(
-        root, "--cached", *NAME_ONLY, "--diff-filter=ACMRTUXB", "--", timeout=timeout
+        root, "--cached", *NAME_ONLY, "--diff-filter=ACMRTUXB", "--", **limits
     )
-    conflicts = _paths(_git(root, "ls-files", "-u", "-z", timeout=timeout))
+    conflicts = _paths(_git(root, "ls-files", "-u", "-z", **limits))
     public = {name for name in tracked | staged | untracked if _public(name)}
     if len(public) > MAX_PATHS:
         raise CheckpointError(f"changed public path count exceeds {MAX_PATHS}")
@@ -422,34 +654,6 @@ def _worktree(root, timeout=None):
     if conflicts:
         raise CheckpointError("unresolved merge conflict in worktree")
     return public
-
-
-def _listed_worktrees(root):
-    """Read a bounded NUL-delimited worktree listing; record fields cannot contain NUL."""
-    fields = _git(
-        root, "worktree", "list", "--porcelain", "-z", timeout=WORKTREE_COMMAND_TIMEOUT
-    ).split(b"\0")
-    entries = []
-    entry = {}
-    for raw in fields:
-        field = os.fsdecode(raw)
-        if not field:
-            if entry:
-                entries.append(entry)
-                entry = {}
-            if len(entries) >= MAX_WORKTREES:
-                break
-            continue
-        key, separator, value = field.partition(" ")
-        if key == "worktree" and separator:
-            entry["path"] = value
-        elif key in {"bare", "prunable", "detached"}:
-            entry[key] = True
-        elif key in {"HEAD", "branch"} and separator:
-            entry[key] = value
-    if entry and len(entries) < MAX_WORKTREES:
-        entries.append(entry)
-    return entries
 
 
 def _gitdir(path, common_dir):
@@ -467,7 +671,7 @@ def _gitdir(path, common_dir):
     return (target if target.is_absolute() else marker.parent / target).resolve()
 
 
-def _worktree_recent(path, common_dir, now):
+def _worktree_recent(path, common_dir):
     """Use admin-directory and selected state-file mtimes as bounded activity evidence."""
     directory = _gitdir(path, common_dir)
     if directory is None:
@@ -484,7 +688,7 @@ def _worktree_recent(path, common_dir, now):
             newest = max(newest, candidate.stat().st_mtime)
         except OSError:
             continue
-    age = now - newest
+    age = time.time() - newest
     return newest > 0 and 0 <= age <= WORKTREE_ACTIVITY_WINDOW
 
 
@@ -497,30 +701,71 @@ BRANCH_NAME_CHARS = "A-Za-z0-9_/-"
 DIRECTORY_NAME_CHARS = "A-Za-z0-9_-"
 
 
-def _name_held(open_text, name, chars):
-    """Whether open_text holds name with no name character, or dot and name character, around it."""
+def _name_tokens(chars):
+    """Match complete names, including internal dots, in the bounded ledger."""
+    return re.compile(rf"(?<![.{chars}])[{chars}]+(?:\.[{chars}]+)*")
+
+
+NAME_SPECS = {
+    "branches": (_name_tokens(BRANCH_NAME_CHARS), BRANCH_NAME_CHARS),
+    "directories": (_name_tokens(DIRECTORY_NAME_CHARS), DIRECTORY_NAME_CHARS),
+}
+
+
+def _held_paths(open_text):
+    """Collect whitespace-bounded words and sentence-dot stems from OPEN.md."""
+    paths = set()
+    for word in open_text.split():
+        paths.add(word)
+        stem = word.removesuffix(".")
+        if stem:
+            paths.add(stem)
+    return paths
+
+
+def _open_worktrees(open_text):
+    """Scan bounded OPEN.md text once for held branch, directory, and path tokens."""
+    names = {"paths": _held_paths(open_text), "text": open_text}
+    for key, (pattern, _) in NAME_SPECS.items():
+        names[key] = {match.group() for match in pattern.finditer(open_text)}
+    return names
+
+
+def _held_name(open_names, key, name):
+    """Whether OPEN.md holds name with no name or dot-name character around it."""
     if not name:
         return False
+    tokens, chars = NAME_SPECS[key]
+    if tokens.fullmatch(name):
+        return name in open_names[key]
+    text = open_names["text"]
+    if name not in text:
+        return False
     pattern = f"(?<![.{chars}])" + re.escape(name) + f"(?![{chars}]|\\.[{chars}])"
-    return re.search(pattern, open_text) is not None
+    return re.search(pattern, text) is not None
 
 
-def _path_held(open_text, path):
-    """Whether open_text holds path bounded by white space, a sentence-ending dot allowed."""
+def _held_path(open_names, path):
+    """Whether OPEN.md holds path bounded by white space, sentence dot allowed."""
+    if not path:
+        return False
+    if not any(char.isspace() for char in path):
+        return path in open_names["paths"]
+    text = open_names["text"]
+    if path not in text:
+        return False
     pattern = r"(?<!\S)" + re.escape(path) + r"(?![^\s.]|\.\S)"
-    return bool(path) and re.search(pattern, open_text) is not None
+    return re.search(pattern, text) is not None
 
 
-def _named_worktree(open_text, entry):
-    """Match branch, directory name, or whole path in bounded OPEN.md text."""
+def _named_worktree(open_names, entry):
+    """Match branch, directory name, or whole path in precomputed OPEN.md sets."""
+    branch = entry.get("branch", "").removeprefix("refs/heads/")
+    directory = Path(entry["path"]).name
     return (
-        _name_held(
-            open_text,
-            entry.get("branch", "").removeprefix("refs/heads/"),
-            BRANCH_NAME_CHARS,
-        )
-        or _name_held(open_text, Path(entry["path"]).name, DIRECTORY_NAME_CHARS)
-        or _path_held(open_text, entry["path"])
+        _held_name(open_names, "branches", branch)
+        or _held_name(open_names, "directories", directory)
+        or _held_path(open_names, entry["path"])
     )
 
 
@@ -536,18 +781,38 @@ def _open_worktree_text(root):
     return raw.decode("utf-8", errors="replace")
 
 
-def _remote_ref_exists(path, ref):
-    """Whether a remote-tracking ref exists locally, with a bounded Git call."""
-    raw = _run(
-        ["git", "rev-parse", "--verify", "--quiet", ref],
+def _resolve_ref(path, ref, budget=None):
+    """Resolve HEAD or a full ref exactly, returning empty only for a missing ref."""
+    result = _git(
         path,
-        allowed=(0, 1),
-        timeout=WORKTREE_COMMAND_TIMEOUT,
+        "show-ref",
+        "--verify",
+        "--hash",
+        ref,
+        budget=budget,
+        ref_check=True,
     )
-    return bool(raw.strip())
+    if result.returncode == 0:
+        return _git_oid("show-ref", result.stdout)
+    # Without --quiet Git can die (128) for a missing ref. Match only that diagnostic.
+    missing = b"fatal: '%s' - not a valid ref\n" % os.fsencode(ref)
+    if not result.stdout and (
+        (result.returncode == 1 and not result.stderr)
+        or (result.returncode == 128 and result.stderr == missing)
+    ):
+        return ""
+    raise CheckpointError(f"git show-ref exited {result.returncode}")
 
 
-def _rev_list_count(path, *refs):
+def _unmoved(path, refs, budget):
+    """Whether every ref still names the commit a judgement used.
+
+    A commit or fetch made while the check runs is not part of what it proved.
+    """
+    return all(_resolve_ref(path, ref, budget) == oid for ref, oid in refs.items())
+
+
+def _rev_list_count(path, *refs, budget=None):
     """Count HEAD commits outside refs, with a bounded Git call."""
     raw = _git(
         path,
@@ -556,26 +821,31 @@ def _rev_list_count(path, *refs):
         "HEAD",
         "--not",
         *refs,
-        timeout=WORKTREE_COMMAND_TIMEOUT,
+        "--",
+        budget=budget,
     )
-    return int(raw.decode().strip())
+    return _git_numbers("rev-list", raw)[0]
 
 
-def _worktree_base_ahead(path, cfg):
+def _worktree_base_ahead(path, cfg, budget):
     """Return whether this branch is pushed to its configured remote and ahead of base."""
-    branch = _branch(path, timeout=WORKTREE_COMMAND_TIMEOUT)
+    branch = _branch(path, budget=budget)
     if not branch:
         return False
-    remote = cfg["remote"]
-    branch_ref = f"refs/remotes/{remote}/{branch}"
-    base_ref = f"refs/remotes/{remote}/{cfg['base']}"
-    if not _remote_ref_exists(path, branch_ref) or not _remote_ref_exists(
-        path, base_ref
-    ):
+    tracking = f"refs/remotes/{cfg['remote']}/"
+    tip = _resolve_ref(path, tracking + branch, budget)
+    if not tip:
         return False
-    return (
-        _rev_list_count(path, branch_ref) == 0 and _rev_list_count(path, base_ref) > 0
+    base = _resolve_ref(path, tracking + cfg["base"], budget)
+    ahead = (
+        bool(base)
+        and _rev_list_count(path, tip, budget=budget) == 0
+        and _rev_list_count(path, base, budget=budget) > 0
     )
+    used = {tracking + branch: tip, tracking + cfg["base"]: base}
+    if not _unmoved(path, used, budget):
+        raise CheckpointError("a tracking ref moved during the worktree check")
+    return ahead
 
 
 def _pull_request_argv(cfg, branch=None):
@@ -667,6 +937,8 @@ def _probe_pull_requests(root, cfg, branches, states, deadline):
     for branch in branches:
         if branch in states or probes >= 3 or time.monotonic() >= deadline:
             continue
+        if not probes:
+            _step("pull request probes")
         probes += 1
         try:
             states[branch] = _probe_one_pull_request(root, cfg, branch)
@@ -683,6 +955,7 @@ def _pull_request_states(root, cfg, branches, deadline):
         return {}, ""
     if time.monotonic() >= deadline:
         return None, "worktree check budget exhausted"
+    _step("pull request listing")
     states, error = _list_pull_requests(root, cfg, deadline)
     if error:
         return None, error
@@ -693,8 +966,8 @@ GATE_SCRATCH_RE = re.compile(r"gate-([1-9][0-9]{0,9})-[0-9]{1,20}")
 MAX_GATE_CMDLINE = 16 * 1024
 
 
-def _gate_scratch_pid(resolved, worktree_paths):
-    """Recognize a gate path beneath any listed checkout of this repository."""
+def _gate_scratch_pid(resolved, worktree_paths=None):
+    """Recognize a gate path beneath a listed checkout, or without paths beneath any folder."""
     for candidate in (resolved, *resolved.parents)[:256]:
         match = GATE_SCRATCH_RE.fullmatch(candidate.name)
         if match is None:
@@ -703,7 +976,7 @@ def _gate_scratch_pid(resolved, worktree_paths):
         if (
             parent.name == "worktrees"
             and parent.parent.name == ".standards"
-            and parent.parent.parent in worktree_paths
+            and (worktree_paths is None or parent.parent.parent in worktree_paths)
         ):
             return int(match[1])
     return None
@@ -741,7 +1014,7 @@ def _existing_worktree(entry):
         return None
 
 
-def _unfinished_candidate(entry, path, *, common_dir, open_text, now, owned, paths):
+def _unfinished_candidate(entry, path, *, common_dir, open_names, owned, paths):
     """Keep dead gate owners independently of session ownership and recent activity."""
     if _is_gate_scratch(path, paths):
         return False
@@ -749,27 +1022,46 @@ def _unfinished_candidate(entry, path, *, common_dir, open_text, now, owned, pat
     if pid is not None:
         entry["gate_reason"] = f"gate owner pid {pid} is not a live praetorctl gate run"
         return True
-    if not _worktree_recent(path, common_dir, now) or (
+    if not _worktree_recent(path, common_dir) or (
         owned is not None and str(path) not in owned
     ):
         return False
-    return not _named_worktree(open_text, entry)
+    return not _named_worktree(open_names, entry)
 
 
-def _recent_unnamed_worktrees(root, common_dir, open_text, now, owned=None):
+def _resolve_worktrees(listed, budget):
+    """Stop directory reads at the scan deadline, retaining the unvisited suffix."""
+    entries = []
+    for entry in listed:
+        if time.monotonic() >= budget.expires:
+            break
+        entries.append((entry, _existing_worktree(entry)))
+    return entries
+
+
+def _is_other_checkout(entry, resolved, root_path):
+    """Report whether a listed worktree is there, has files and is not this checkout."""
+    if resolved is None or resolved == root_path:
+        return False
+    return not (entry.get("bare") or entry.get("prunable"))
+
+
+def _recent_unnamed_worktrees(root, common_dir, open_names, budget, owned=None):
     """Select session worktrees, retaining abandoned gate scratch regardless of ownership."""
-    root_path = Path(
-        _git(root, "rev-parse", "--show-toplevel", timeout=WORKTREE_COMMAND_TIMEOUT)
-        .decode()
-        .strip()
-    ).resolve()
-    entries = [(entry, _existing_worktree(entry)) for entry in _listed_worktrees(root)]
+    _step("worktree listing")
+    raw = _git(root, "rev-parse", "--show-toplevel")
+    root_path = Path(_git_text("rev-parse", raw, path=True)).resolve()
+    listed = common.listed_worktrees(root, budget, cap=WORKTREE_CHECK_BUDGET)
+    _step("worktree activity")
+    entries = _resolve_worktrees(listed, budget)
     paths = {path for _entry, path in entries if path is not None}
     candidates = []
+    checked = 0
     for entry, resolved in entries:
-        if resolved is None or resolved == root_path:
-            continue
-        if entry.get("bare") or entry.get("prunable"):
+        if time.monotonic() >= budget.expires:
+            break
+        checked += 1
+        if not _is_other_checkout(entry, resolved, root_path):
             continue
         entry["path"] = str(resolved)
         entry["branch"] = entry.get("branch", "").removeprefix("refs/heads/")
@@ -777,13 +1069,36 @@ def _recent_unnamed_worktrees(root, common_dir, open_text, now, owned=None):
             entry,
             resolved,
             common_dir=common_dir,
-            open_text=open_text,
-            now=now,
+            open_names=open_names,
             owned=owned,
             paths=paths,
         ):
             candidates.append((entry, resolved))
-    return candidates
+    judged = {str(path) for _entry, path in entries[:checked] if path is not None}
+    left = _unread_checkouts(listed, checked, root_path)
+    left = _possibly_owned(left, judged, owned)
+    return candidates, [e["path"] for e in left if not _named_worktree(open_names, e)]
+
+
+def _unread_checkouts(listed, checked, root_path):
+    """The listed worktrees that no one looked at, without this checkout and those without files.
+
+    The listing alone decides, for the time to read directories is over.
+    """
+    left = listed[checked:] + listed.unread
+    return [e for e in left if _is_other_checkout(e, Path(e["path"]), root_path)]
+
+
+def _possibly_owned(entries, judged, owned):
+    """Drop unread worktrees that cannot be this session's; keep each gate scratch checkout.
+
+    Their paths are not resolved, so a comparison with the record proves nothing. Once every
+    owned worktree is among the judged ones, the rest belongs to other sessions. The name alone
+    tells a gate checkout: Git can list the checkout above it by another path, as after a move.
+    """
+    if owned is None or not owned <= judged:
+        return entries
+    return [e for e in entries if _gate_scratch_pid(Path(e["path"])) is not None]
 
 
 def _session_owned_worktrees(common_dir):
@@ -794,29 +1109,19 @@ def _session_owned_worktrees(common_dir):
     record_file = (
         common_dir / "praetor-checkpoint" / "sessions" / f"{session_hash}.json"
     )
-    try:
-        with record_file.open("rb") as stream:
-            raw = stream.read(MAX_RECORD_BYTES + 1)
-        if len(raw) > MAX_RECORD_BYTES:
-            return None
-        data = json.loads(raw)
-        if not isinstance(data, list):
-            return None
-        return {str(Path(p).resolve()) for p in data if isinstance(p, str)}
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-        return None
+    return common.session_worktrees(record_file)
 
 
-def _public_change_reason(path):
+def _public_change_reason(path, budget):
     """Return public dirty-path count or the existing worktree reader's failure."""
     try:
-        public = _worktree(path, timeout=WORKTREE_COMMAND_TIMEOUT)
+        public = _worktree(path, budget=budget)
         return [f"{len(public)} public change(s)"] if public else []
     except (CheckpointError, OSError) as error:
         return [str(error)]
 
 
-def _content_in_base(path, cfg, base=None):
+def _content_in_base(path, cfg, budget, base=None, head=None):
     """Whether the worktree's net change since its merge base is already in the remote base.
 
     A branch that landed through a squash or a train has neither a remote copy of its commits
@@ -826,68 +1131,79 @@ def _content_in_base(path, cfg, base=None):
     """
     remote, base = cfg.get("remote") or "origin", base or cfg.get("base") or "main"
     base_ref = f"refs/remotes/{remote}/{base}"
-    if not _remote_ref_exists(path, base_ref):
+    base_oid = _resolve_ref(path, base_ref, budget)
+    if not base_oid:
         return False
-    fork = _git(path, "merge-base", base_ref, "HEAD", timeout=LANDED_CHECK_TIMEOUT)
-    diff = ["diff", "--binary", *WORKTREE_DIFF, fork.decode().strip(), "HEAD"]
-    patch = _git(path, *diff, timeout=LANDED_CHECK_TIMEOUT)
-    return not patch.strip() or _reverse_applies(path, base_ref, patch)
+    head = head or _resolve_ref(path, "HEAD", budget)
+    if not head:
+        return False
+    limits = {"timeout": LANDED_CHECK_TIMEOUT, "budget": budget}
+    result = _git(path, "merge-base", base_oid, head, ref_check=True, **limits)
+    if _optional_git_text("merge-base", result) is None:
+        return False  # Unrelated histories share no base; another one may still match.
+    fork = _git_oid("merge-base", result.stdout)
+    patch = _git(path, "diff", "--binary", *WORKTREE_DIFF, fork, head, "--", **limits)
+    landed = not patch or _reverse_applies(path, base_oid, patch, budget)
+    return landed and _unmoved(path, {base_ref: base_oid, "HEAD": head}, budget)
 
 
-def _reverse_applies(path, base_ref, patch):
-    """Whether patch applies in reverse to base_ref, on an index in a temporary folder."""
+def _reverse_applies(path, base_oid, patch, budget):
+    """Whether patch applies in reverse to the resolved base on a temporary index."""
     with tempfile.TemporaryDirectory(prefix="praetor-landed-") as scratch:
         index = Path(scratch) / "index"
         change = Path(scratch) / "change.patch"
         change.write_bytes(patch)
-        _git(path, "read-tree", base_ref, index=index, timeout=LANDED_CHECK_TIMEOUT)
+        _git(
+            path,
+            "read-tree",
+            base_oid,
+            index=index,
+            timeout=LANDED_CHECK_TIMEOUT,
+            budget=budget,
+        )
         check = ["apply", "--check", "--reverse", "--cached", str(change)]
         try:
-            _git(path, *check, index=index, timeout=LANDED_CHECK_TIMEOUT)
+            _git(path, *check, index=index, timeout=LANDED_CHECK_TIMEOUT, budget=budget)
         except CheckpointError:
             return False
     return True
 
 
-def _landed(path, cfg):
+def _landed(path, cfg, budget):
     """_content_in_base, failing closed: a check that cannot run leaves the worktree judged."""
     try:
-        return _content_in_base(path, cfg)
+        return _content_in_base(path, cfg, budget)
     except (CheckpointError, ValueError, OSError):
         return False
 
 
-def _landed_by_pull_request(path, cfg, marks):
+def _landed_by_pull_request(path, cfg, marks, budget):
     """Whether a merged pull request carried this HEAD, or put its change into the PR's base.
 
     Pull requests land on more bases than the configured one (an operations repository lands on
     its role branch), and that base may since have changed the same lines, so no reversed patch
-    applies. A base name outside REF_NAME never reaches git. Fails closed like _landed.
+    applies. Only a base that passes Git's name check reaches the remote-ref
+    lookup and patch check. A process failure leaves the worktree unfinished.
     """
     merged = [mark[1:] for mark in marks if isinstance(mark, tuple)]
     if not merged:
         return False
     try:
-        head = _git(path, "rev-parse", "HEAD", timeout=WORKTREE_COMMAND_TIMEOUT)
-        if head.decode().strip() in {oid for oid, _base in merged}:
-            return True
+        head = _resolve_ref(path, "HEAD", budget)
+        if not head:
+            return False
+        if head in {oid for oid, _base in merged}:
+            return _unmoved(path, {"HEAD": head}, budget)
         return any(
-            REF_NAME.fullmatch(base)
-            and ".." not in base
-            and "//" not in base
-            and _content_in_base(path, cfg, base)
+            _valid_ref_name(base, budget=budget)
+            and _content_in_base(path, cfg, budget, base, head)
             for _oid, base in merged
         )
     except (CheckpointError, ValueError, OSError):
         return False
 
 
-def _worktree_unpublished_count(path):
-    """Count HEAD commits unreachable from every remote, using the canonical criterion."""
-    return _rev_list_count(path, "--remotes")
-
-
-def _worktree_pr_needed(path, cfg, reasons):
+def _worktree_pr_needed(path, cfg, reasons, budget):
     """Check unpublished commits and base ahead; append reasons and return the PR check kind.
 
     "pushed": the branch is pushed and ahead of base, so it needs an open or merged pull
@@ -895,7 +1211,7 @@ def _worktree_pr_needed(path, cfg, reasons):
     pull request of its head may show it landed (_landed_by_pull_request). "": no PR check.
     """
     try:
-        count = _worktree_unpublished_count(path)
+        count = _rev_list_count(path, "--remotes", budget=budget)
     except (CheckpointError, ValueError, OSError) as error:
         reasons.append(f"commit state not verified ({error})")
         return ""
@@ -907,27 +1223,26 @@ def _worktree_pr_needed(path, cfg, reasons):
     if not enabled:
         return ""
     try:
-        return "pushed" if _worktree_base_ahead(path, cfg) else ""
+        return "pushed" if _worktree_base_ahead(path, cfg, budget) else ""
     except (CheckpointError, ValueError, OSError) as error:
         reasons.append(f"pull request state not verified ({error})")
         return ""
 
 
-def _judge_worktree(root, cfg, entry, path, deadline):
+def _judge_worktree(root, cfg, entry, path, budget):
     """Return one worktree's unfinished reasons and the kind of PR check it needs."""
-    if time.monotonic() >= deadline:
-        return (
-            entry,
-            ["pull request state not verified (worktree check budget exhausted)"],
-            "",
-        )
-    reasons = _public_change_reason(path)
-    if entry.get("gate_reason"):
-        reasons.append(entry["gate_reason"])
-    if not reasons and _landed(path, cfg):
-        return entry, [], ""
-    needs_pr = _worktree_pr_needed(path, cfg, reasons)
-    return entry, reasons, needs_pr
+    reasons = [entry["gate_reason"]] if entry.get("gate_reason") else []
+    if time.monotonic() >= budget.expires:
+        return entry, [*reasons, BUDGET_REASON], ""
+    try:
+        reasons.extend(_public_change_reason(path, budget))
+        if not reasons and _landed(path, cfg, budget):
+            return entry, [], ""
+        needs_pr = _worktree_pr_needed(path, cfg, reasons, budget)
+        return entry, reasons, needs_pr
+    except _BudgetExhausted as error:
+        reasons.append(str(error))
+        return entry, reasons, ""
 
 
 def _ordered_map(fn, items):
@@ -965,13 +1280,13 @@ def _ordered_map(fn, items):
     return results
 
 
-def _judge_worktree_candidates(root, cfg, candidates, deadline):
+def _judge_worktree_candidates(root, cfg, candidates, budget):
     """Separate unfinished records from branches requiring bounded PR state reads.
 
     Pushed candidates come first, so landed ones never take the three explicit-head probes a
     pushed branch outside the listing needs; a detached HEAD names no branch to look up.
     """
-    jobs = [(cfg, entry, path, deadline) for entry, path in candidates]
+    jobs = [(cfg, entry, path, budget) for entry, path in candidates]
     results = _ordered_map(lambda job: _judge_worktree(root, *job), jobs)
     records = [(entry, reasons) for entry, reasons, _ in results]
     pr_candidates = []
@@ -982,7 +1297,7 @@ def _judge_worktree_candidates(root, cfg, candidates, deadline):
     return records, pr_candidates
 
 
-def _apply_pull_request_states(cfg, pr_candidates, states):
+def _apply_pull_request_states(cfg, pr_candidates, states, budget):
     """Judge each candidate by its branch's PR states; return the unverified pushed count.
 
     A landed candidate keeps its unpublished-commit reason unless a merged pull request shows
@@ -994,8 +1309,13 @@ def _apply_pull_request_states(cfg, pr_candidates, states):
     for entry, reasons, kind in pr_candidates:
         state = states.get(entry["branch"])
         if kind == "landed":
-            if state and _landed_by_pull_request(Path(entry["path"]), cfg, state):
-                reasons.clear()
+            try:
+                if state and _landed_by_pull_request(
+                    Path(entry["path"]), cfg, state, budget
+                ):
+                    reasons.clear()
+            except _BudgetExhausted as error:
+                reasons.append(str(error))
         elif state is None or "UNVERIFIED" in state:
             reasons.append("pull request state not verified")
         elif not state.intersection({"OPEN", "MERGED"}):
@@ -1007,45 +1327,99 @@ def _apply_pull_request_states(cfg, pr_candidates, states):
 
 def _git_common_dir(root):
     """Resolve repository common Git directory."""
-    raw = (
-        _git(
-            root,
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-common-dir",
-            timeout=WORKTREE_COMMAND_TIMEOUT,
-        )
-        .decode()
-        .strip()
+    raw = _git(
+        root,
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-common-dir",
     )
-    return Path(raw).resolve()
+    return Path(_git_text("rev-parse", raw, path=True)).resolve()
 
 
 def _unfinished_worktree_records(root, cfg):
     """Observe recent worktrees; return records, skip note, unverified count."""
-    deadline = time.monotonic() + WORKTREE_CHECK_BUDGET
+    budget = _STOP.budget or HookBudget(WORKTREE_CHECK_BUDGET)
+    _step("common Git directory")
     common_dir = _git_common_dir(root)
     owned = _session_owned_worktrees(common_dir)
-    candidates = _recent_unnamed_worktrees(
-        root, common_dir, _open_worktree_text(root), time.time(), owned=owned
+    _step("open ledger")
+    names = _open_worktrees(_open_worktree_text(root))
+    candidates, unread = _recent_unnamed_worktrees(
+        root, common_dir, names, budget, owned=owned
     )
-    records, pr_candidates = _judge_worktree_candidates(root, cfg, candidates, deadline)
+    if candidates:
+        _step("unfinished worktree scan")
+    records, pr_candidates = _judge_worktree_candidates(root, cfg, candidates, budget)
     states, skipped = _pull_request_states(
-        root, cfg, [item[0]["branch"] for item in pr_candidates], deadline
+        root, cfg, [item[0]["branch"] for item in pr_candidates], budget.expires
     )
-    unverified_pushed = _apply_pull_request_states(cfg, pr_candidates, states)
+    if states and any(kind == "landed" for _, _, kind in pr_candidates):
+        _step("landed check")
+    unverified_pushed = _apply_pull_request_states(cfg, pr_candidates, states, budget)
     unfinished = [(entry, reasons) for entry, reasons in records if reasons]
+    unfinished.extend(
+        ({"path": path, "branch": ""}, [UNREAD_REASON]) for path in unread
+    )
     if owned is None:
         for _entry, reasons in unfinished:
             reasons.append(OWNERSHIP_UNKNOWN_REASON)
     return unfinished, skipped, unverified_pushed
 
 
+def _bounded_worktree_records(root, cfg):
+    """Tighten the stop deadline for the scan, then restore it for checkout stability."""
+    budget = _STOP.budget
+    deadline = budget.expires
+    budget.expires = min(
+        deadline - STABILITY_RESERVE,
+        time.monotonic() + WORKTREE_CHECK_BUDGET - 2 * common.CHECKPOINT_GRACE,
+    )
+    try:
+        return _unfinished_worktree_records(root, cfg)
+    finally:
+        budget.expires = deadline
+
+
+def _worktree_actions(records, result):
+    """Leave room for the remainder, PR lookup and a final stability failure."""
+    unread = [
+        entry["path"]
+        for entry, reasons in records
+        if BUDGET_REASON in reasons or UNREAD_REASON in reasons
+    ]
+    if unread:
+        result["unread_worktrees"] = len(unread)
+        names = ", ".join(json.dumps(path[:160]) for path in unread[:3])
+        result["actions"].append(
+            f"{len(unread)} unread worktree(s), retry: {names}"[
+                : common.MAX_ACTION_LENGTH
+            ]
+        )
+    actions = result["actions"]
+    limit = min(MAX_WORKTREE_ACTIONS, common.MAX_CHECKPOINT_ACTIONS - len(actions) - 3)
+    for entry, reasons in records[:limit]:
+        path = entry["path"]
+        if not path.isprintable():
+            path = json.dumps(path)
+        branch = entry["branch"] or "detached"
+        message = (
+            f"Unfinished worktree {path[:400]} ({branch[:200]}): "
+            f"{', '.join(reasons)}; finish it (commit, push, PR) or name it in "
+            ".workingdir/OPEN.md with id, branch, last step, next step"
+        )
+        actions.append(message[: common.MAX_ACTION_LENGTH])
+    more = len(records) - limit
+    if more > 0:
+        actions.append(
+            f"Unfinished worktrees: and {more} more; name them in .workingdir/OPEN.md"
+        )
+
+
 def _add_unfinished_worktrees(root, cfg, result):
     """Append bounded stop actions for every recent unnamed worktree with unfinished work."""
     if result.get("deferred"):
         return
-    records, skipped, unverified_pushed = _unfinished_worktree_records(root, cfg)
+    records, skipped, unverified_pushed = _bounded_worktree_records(root, cfg)
     result["unfinished_worktrees"] = [
         {"path": item[0]["path"], "branch": item[0]["branch"], "reasons": item[1]}
         for item in records[:MAX_UNFINISHED_WORKTREES]
@@ -1055,18 +1429,7 @@ def _add_unfinished_worktrees(root, cfg, result):
     )
     if skipped:
         result["pull_request_check_skipped"] = skipped
-    for entry, reasons in records[:MAX_WORKTREE_ACTIONS]:
-        reason_text = ", ".join(reasons)
-        result["actions"].append(
-            f"Unfinished worktree {entry['path']} ({entry['branch'] or 'detached'}): "
-            f"{reason_text}; finish it (commit, push, PR) or name it in .workingdir/OPEN.md "
-            "with id, branch, last step, next step"
-        )
-    more = max(0, len(records) - MAX_WORKTREE_ACTIONS)
-    if more:
-        result["actions"].append(
-            f"Unfinished worktrees: and {more} more; name them in .workingdir/OPEN.md"
-        )
+    _worktree_actions(records, result)
     if unverified_pushed:
         result["actions"].append(
             f"Pull request lookup failed ({skipped}): {unverified_pushed} pushed "
@@ -1074,23 +1437,28 @@ def _add_unfinished_worktrees(root, cfg, result):
         )
 
 
-def _branch(root, timeout=None):
-    """Read the current branch, returning an empty name on detached HEAD."""
-    return (
-        _run(
-            ["git", "symbolic-ref", "--quiet", "--short", "HEAD"],
-            root,
-            allowed=(0, 1),
-            timeout=timeout,
-        )
-        .decode()
-        .strip()
+def _branch(root, budget=None):
+    """Read the full symbolic target. Shortening can add heads/ for an ambiguous name."""
+    result = _git(
+        root,
+        "symbolic-ref",
+        "--quiet",
+        "HEAD",
+        budget=budget,
+        ref_check=True,
     )
+    ref = _optional_git_text("symbolic-ref", result)
+    if ref is None:
+        return ""
+    prefix = "refs/heads/"
+    if not ref.startswith(prefix) or ref == prefix:
+        raise CheckpointError("git symbolic-ref returned a malformed branch")
+    return ref.removeprefix(prefix)
 
 
 def _remote_url(root, remote):
     """Read the configured URL of the selected Git remote."""
-    return _git(root, "remote", "get-url", remote).decode().strip()
+    return _git_text("remote get-url", _git(root, "remote", "get-url", remote))
 
 
 def _ssh_transport_disabled(url):
@@ -1109,20 +1477,13 @@ def _push_transport_disabled(root, cfg):
         url = _remote_url(root, cfg["remote"])
     except CheckpointError:
         return False
-    if (
-        url.startswith("git@")
-        or url.startswith("ssh://")
-        or urlsplit(url).scheme == "ssh"
-    ):
+    if url.startswith(("git@", "ssh://")) or urlsplit(url).scheme == "ssh":
         return _ssh_transport_disabled(url)
     if urlsplit(url).scheme != "https" or os.environ.get("GIT_TERMINAL_PROMPT") != "0":
         return False
-    helper = (
-        _git(root, "config", "--get", "credential.helper", allowed=(0, 1))
-        .decode()
-        .strip()
+    return not _config_value(
+        _git(root, "config", "--null", "--get", "credential.helper", ref_check=True)
     )
-    return not helper
 
 
 def _forge_token_absent():
@@ -1178,42 +1539,51 @@ def _validate_remote(url, repository, remote="origin"):
         and REPO_PART.fullmatch(owner)
         and name in {expected_name, f"{expected_name}.git"}
     ):
-        mismatch += (
-            f"; update {remote} with: git remote set-url {remote} "
-            f"git@github.com:{repository}.git"
-        )
+        mismatch += _remote_repair(remote, repository)
     raise CheckpointError(mismatch)
+
+
+def _remote_repair(remote, repository):
+    """Offer the repair only where Python can quote both shell arguments."""
+    try:
+        import shlex
+    except ModuleNotFoundError:
+        # Minimal Python lacks shlex. Keep the refusal without a command.
+        return ""
+    target = shlex.quote(f"git@github.com:{repository}.git")
+    name = shlex.quote(remote)
+    # shlex quotes for a POSIX shell only; cmd expands %NAME% even inside quotes.
+    if not POSIX and not re.fullmatch(r"[A-Za-z0-9._/-]+", remote):
+        return ""
+    return f"; update {name} with: git remote set-url {name} {target}"
 
 
 def _remote_refs(root, cfg, branch):
     """Read the remote branch and base object IDs within observation bounds."""
     branch_ref = f"refs/heads/{branch}"
     base_ref = f"refs/heads/{cfg['base']}"
-    lines = (
-        _git(
-            root,
-            "ls-remote",
-            "--heads",
-            cfg["remote"],
-            branch_ref,
-            base_ref,
-            network=True,
-        )
-        .decode()
-        .splitlines()
+    raw = _git(
+        root, "ls-remote", "--heads", cfg["remote"], branch_ref, base_ref, network=True
     )
+    expected = {os.fsencode(ref): ref for ref in (branch_ref, base_ref)}
+    lines = raw.split(b"\n")
+    if lines.pop():  # A nonempty tail is a truncated record.
+        raise CheckpointError("git ls-remote branch/base response is malformed")
     refs = {}
     for line in lines:
-        fields = line.split()
-        if (
-            len(fields) != 2
-            or not OID.fullmatch(fields[0])
-            or fields[1] not in {branch_ref, base_ref}
-        ):
-            raise CheckpointError("remote branch/base response is malformed")
-        if fields[1] in refs:
-            raise CheckpointError("remote branch/base response contains duplicate refs")
-        refs[fields[1]] = fields[0]
+        raw_oid, tab, name = line.partition(b"\t")
+        oid = _git_oid("ls-remote", raw_oid + b"\n")
+        if not tab or name not in expected:
+            tail = tab and b"\t" not in name
+            if tail and name.endswith(tuple(b"/" + ref for ref in expected)):
+                continue  # ls-remote matches the tail of a ref name, too.
+            raise CheckpointError("git ls-remote branch/base response is malformed")
+        ref = expected[name]
+        if ref in refs:
+            raise CheckpointError(
+                "git ls-remote branch/base response contains duplicate refs"
+            )
+        refs[ref] = oid
     return refs, branch_ref, base_ref
 
 
@@ -1229,18 +1599,12 @@ def _branch_publication(root, head, remote_oid):
         raise CheckpointError(
             "live branch object is unavailable locally; fetch the configured remote"
         ) from error
-    if _git(root, "rev-parse", "--is-shallow-repository").decode().strip() != "false":
+    if _git_flag("rev-parse", _git(root, "rev-parse", "--is-shallow-repository")):
         raise CheckpointError(
             "branch ancestry is unverified in shallow history; fetch missing history and review"
         )
-    counts = (
-        _git(root, "rev-list", "--left-right", "--count", f"{head}...{remote_oid}")
-        .decode()
-        .split()
-    )
-    if len(counts) != 2 or any(not value.isdecimal() for value in counts):
-        raise CheckpointError("branch ancestry count is malformed")
-    local_only, remote_only = map(int, counts)
+    counts = _git(root, "rev-list", "--left-right", "--count", f"{head}...{remote_oid}")
+    local_only, remote_only = _git_numbers("rev-list", counts, count=2)
     if remote_only == 0:
         return "due_push", [PUSH_ACTION]
     if local_only == 0:
@@ -1270,9 +1634,9 @@ def _publication(root, cfg, branch, head, observation=None):
     status, actions = _branch_publication(root, head, refs.get(branch_ref))
     if status in {"remote_ahead", "diverged"}:
         return status, actions
-    ahead = int(
-        _git(root, "rev-list", "--count", f"{base_oid}..{head}").decode().strip()
-    )
+    ahead = _git_numbers(
+        "rev-list", _git(root, "rev-list", "--count", f"{base_oid}..{head}")
+    )[0]
     if ahead <= 0:
         return "not_ahead", []
     if status == "due_push":
@@ -1609,21 +1973,14 @@ def _observe_worktree(root, cfg, event, include_paths, result, *, require_branch
 
 def _verified_head(root):
     """Read HEAD and reject a malformed Git object ID."""
-    head = (
-        _git(root, "rev-parse", "--verify", "--quiet", "HEAD", allowed=(0, 1))
-        .decode()
-        .strip()
-    )
-    if head and not OID.fullmatch(head):
-        raise CheckpointError("HEAD is not a valid Git object ID")
-    return head
+    return _resolve_ref(root, "HEAD")
 
 
 def _commit_due(root, cfg, event, head, public):
     """Determine whether age, file count or the stop event requires a commit."""
     age = (
         time.time()
-        - int(_git(root, "show", "-s", "--format=%ct", "HEAD").decode().strip())
+        - _git_numbers("show", _git(root, "show", "-s", "--format=%ct", head, "--"))[0]
         if head
         else cfg["commit_after_minutes"] * 60
     )
@@ -1647,6 +2004,7 @@ def _observe_publication(root, cfg, event, result):
     """Record publication actions for an eligible stop checkpoint."""
     if event != "stop" or not cfg["publish"] or not result["head"]:
         return
+    _step("publication check")
     branch = result["branch"]
     allowed = any(branch.startswith(prefix) for prefix in cfg["branch_prefixes"])
     if not branch:
@@ -1690,13 +2048,7 @@ def _observe_base(root, cfg, result):
 
 def _validate_stability(root, head, public, result):
     """Refuse observations whose branch, head or public changes moved mid-check."""
-    if (
-        _branch(root) != result["branch"]
-        or _git(root, "rev-parse", "--verify", "--quiet", "HEAD", allowed=(0, 1))
-        .decode()
-        .strip()
-        != head
-    ):
+    if _branch(root) != result["branch"] or _verified_head(root) != head:
         raise CheckpointError(
             "branch or HEAD changed during checkpoint observation; retry"
         )
@@ -1708,6 +2060,7 @@ def _validate_stability(root, head, public, result):
 
 def _inspect_enabled_checkpoint(root, cfg, event, include_paths, result):
     """Observe enabled checkout state, publication, and stop-only linked worktrees."""
+    _step("current checkout")
     deferral = _detached_job_deferral(root, cfg)
     head, public = _observe_worktree(
         root, cfg, event, include_paths, result, require_branch=deferral is None
@@ -1726,7 +2079,31 @@ def _inspect_enabled_checkpoint(root, cfg, event, include_paths, result):
     if event == "stop":
         _add_unfinished_worktrees(root, cfg, result)
     result["due"] = bool(result["actions"])
+    _step("checkout stability")
     _validate_stability(root, head, public, result)
+    return result
+
+
+def _report_failure(result, error):
+    """Keep earlier actions visible when a later stop read cannot be verified."""
+    active = _STOP.budget
+    reason = f"{active.phase}: {error}" if active else str(error)
+    result["publication_status"] = "error"
+    if active and active.phase in {
+        "common Git directory",
+        "open ledger",
+        "worktree listing",
+        "worktree activity",
+        "checkout stability",
+    }:
+        had_actions = bool(result["actions"])
+        result.update(enabled=True, due=True)
+        result["actions"].append(
+            f"Retry checkpoint after {reason}"[: common.MAX_ACTION_LENGTH]
+        )
+        if had_actions:
+            return result
+    result["error"] = reason
     return result
 
 
@@ -1736,7 +2113,12 @@ def inspect_checkpoint(root: Path, event: str, include_paths: bool = False) -> d
     if event not in {"tool", "stop"}:
         result.update(error="event must be tool or stop", publication_status="error")
         return result
+    previous = _STOP.budget
+    _STOP.budget = None
     try:
+        if event == "stop":
+            _STOP.budget = _stop_budget()
+            _step("configuration")
         cfg = _config(root)
         if not cfg.get("enabled", False):
             if event == "stop":
@@ -1744,15 +2126,17 @@ def inspect_checkpoint(root: Path, event: str, include_paths: bool = False) -> d
                 result["due"] = bool(result["actions"])
             return result
         return _inspect_enabled_checkpoint(root, cfg, event, include_paths, result)
-    except (CheckpointError, ValueError, OSError) as error:
-        result["publication_status"] = "error"
-        result["error"] = str(error)
-        return result
+    except (CheckpointError, HookError, _BudgetExhausted, ValueError, OSError) as error:
+        return _report_failure(result, error)
+    finally:
+        _STOP.budget = previous
 
 
 def _prepare_native_session(args):
     """Bridge Go to the same bounded session implementation used by the Python adapter."""
     try:
+        stopping = args.event == "stop"
+        budget = _stop_budget() if stopping else HookBudget(5)
         raw = sys.stdin.buffer.read(MAX_OUTPUT + 1)
         if len(raw) > MAX_OUTPUT:
             raise ValueError("oversized checkpoint session input")
@@ -1760,13 +2144,13 @@ def _prepare_native_session(args):
         if not isinstance(payload, dict):
             raise TypeError("checkpoint session input must be an object")
         session_hash = prepare_checkpoint_session(
-            payload, args.root.resolve(), HookBudget(5), args.event == "stop"
+            payload, args.root.resolve(), budget, stopping
         )
         print(
             "PRAETOR_CHECKPOINT_SESSION=" + session_hash
         )  # caveman:not-applicable structured-protocol
         return 0
-    except (HookError, OSError, TypeError, ValueError) as error:
+    except (CheckpointError, HookError, OSError, TypeError, ValueError) as error:
         print("checkpoint session: " + str(error)[:1000], file=sys.stderr)
         return 1
 

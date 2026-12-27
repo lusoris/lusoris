@@ -3,6 +3,7 @@ version: 1
 repository:
   owner: lusoris
   name: lusoris
+  forge: github
   visibility: ""
   description: ""
   homepage: ""
