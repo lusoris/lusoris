@@ -45,6 +45,6 @@ I'm Kilian, based in Germany, and I build open-source software for video quality
 
 </details>
 
-<a name="contact"></a>Talk to me on [Discord](https://discord.gg/xrNmh56vb7). <a name="sponsoring"></a>[GitHub Sponsors](https://github.com/sponsors/lusoris) or [Patreon](https://www.patreon.com/cw/Lusoris) help pay for CI and GPU test runs. Sponsorship buys no support and no priority.
+<a name="contact"></a>Talk to me on [Discord](https://discord.gg/xrNmh56vb7). <a name="sponsoring"></a>[GitHub Sponsors](https://github.com/sponsors/lusoris) or [Patreon](https://www.patreon.com/cw/Lusoris) helps pay for CI and GPU test runs. Sponsorship buys no support and no priority.
 
 <sub>My avatar is a character in the style of the Go gopher. The Go gopher was designed by Renee French and is licensed under the Creative Commons Attribution 4.0 licence. The upstream section is generated from <a href="upstream.json">upstream.json</a> by <a href="tools/render.py">tools/render.py</a>.</sub>
