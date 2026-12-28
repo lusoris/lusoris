@@ -25,12 +25,12 @@ I'm Kilian, based in Germany, and I build open-source software for video quality
 <a name="upstream"></a>
 
 <details>
-<summary><!-- upstream-count:start -->34 of my pull requests are merged across 11 projects<!-- upstream-count:end --></summary>
+<summary><!-- upstream-count:start -->35 of my pull requests are merged across 11 projects<!-- upstream-count:end --></summary>
 
 <!-- upstream:start -->
 | Project | Merged |
 | :-- | --: |
-| [FFmpeg](https://ffmpeg.org/) | [22](https://code.ffmpeg.org/FFmpeg/FFmpeg/pulls?state=closed&poster=1392) |
+| [FFmpeg](https://ffmpeg.org/) | [23](https://code.ffmpeg.org/FFmpeg/FFmpeg/pulls?state=closed&poster=1392) |
 | [OpenVINO Model Server](https://github.com/openvinotoolkit/model_server) | [2](https://github.com/openvinotoolkit/model_server/pulls?q=is%3Apr+is%3Amerged+author%3Alusoris) |
 | [Vulkan Validation Layers](https://github.com/KhronosGroup/Vulkan-ValidationLayers) | [1](https://github.com/KhronosGroup/Vulkan-ValidationLayers/pulls?q=is%3Apr+is%3Amerged+author%3Alusoris) |
 | [Paperclip](https://github.com/paperclipai/paperclip) | [1](https://github.com/paperclipai/paperclip/pulls?q=is%3Apr+is%3Amerged+author%3Alusoris) |
